@@ -1,7 +1,36 @@
 import os
 import sys
+import time
 
 import numpy as np
+
+
+def _enable_crash_log():
+    """
+    If the app dies in native code (a hard Windows crash), write the Python
+    stack of every thread to crash_log.txt next to the app, so it can be read
+    afterwards. Falls back to the temp folder if the app folder is read-only.
+    """
+    import faulthandler
+    import tempfile
+
+    base = (
+        os.path.dirname(sys.executable)
+        if getattr(sys, "frozen", False)
+        else os.path.dirname(os.path.abspath(__file__))
+    )
+    for folder in (base, tempfile.gettempdir()):
+        try:
+            stream = open(os.path.join(folder, "crash_log.txt"), "a", buffering=1)
+            faulthandler.enable(file=stream, all_threads=True)
+            stream.write(f"\n--- started {time.ctime()} (pid {os.getpid()}) ---\n")
+            return stream
+        except OSError:
+            continue
+    return None
+
+
+_CRASH_LOG = _enable_crash_log()  # keep a reference so the file stays open
 
 from PySide6.QtWidgets import (
     QApplication,
@@ -100,7 +129,7 @@ class MainWindow(QMainWindow):
         options.addStretch(1)
         layout.addLayout(options)
 
-        self.cuda_label = QLabel("PyTorch / CUDA: checking...")
+        self.cuda_label = QLabel("Inference device: chosen when tracking starts")
         layout.addWidget(self.cuda_label)
 
         # ---- Preview -----------------------------------------------
@@ -160,7 +189,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(box)
 
         self.refresh_controls()
-        QTimer.singleShot(300, self.update_cuda_info)
 
     # ------------------------------------------------------------------
     # Source selection
@@ -186,24 +214,6 @@ class MainWindow(QMainWindow):
         if path:
             self.video_file = path
             self.video_label.setText(f"Video file: {path}")
-
-    def update_cuda_info(self):
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                text = f"PyTorch {torch.__version__} | CUDA available: {torch.cuda.get_device_name(0)}"
-            elif torch.version.cuda is None:
-                text = f"PyTorch {torch.__version__} | CPU-only build (no CUDA support installed)"
-            else:
-                text = (
-                    f"PyTorch {torch.__version__} | CUDA build, but no usable GPU "
-                    "(check the NVIDIA driver)"
-                )
-        except Exception as error:
-            text = f"PyTorch not available: {error}"
-
-        self.cuda_label.setText(text)
 
     def is_running(self):
         return any(
@@ -294,6 +304,7 @@ class MainWindow(QMainWindow):
             return
 
         self.stat_labels["device"].setText(device_name)
+        self.cuda_label.setText(f"Inference device: {device_name}")
         self.preview.setText("Connecting to camera...")
 
         self.camera_worker = CameraWorker(
@@ -410,6 +421,16 @@ if __name__ == "__main__":
     import multiprocessing
 
     multiprocessing.freeze_support()  # needed for PyInstaller on Windows
+
+    if "--gentl-diagnose" in sys.argv:
+        # Lists the real GenTL devices and measures acquisition, no GUI/models.
+        # Extra arguments are passed on, e.g.:
+        #   SpacecraftTracker.exe --gentl-diagnose --cti "C:\\path\\GenTL.dll"
+        import gentl_diagnose
+
+        index = sys.argv.index("--gentl-diagnose")
+        sys.argv = ["gentl_diagnose"] + sys.argv[index + 1:]
+        sys.exit(gentl_diagnose.main())
 
     if "--selftest" in sys.argv:
         # Headless check used to verify a packaged build: loads the models and

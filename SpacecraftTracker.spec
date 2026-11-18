@@ -3,7 +3,7 @@
 # (build_windows.bat does the whole thing.)
 
 import os
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas, binaries, hiddenimports = [], [], []
 
@@ -16,6 +16,11 @@ for package in (
     datas += d
     binaries += b
     hiddenimports += h
+
+# PyTorch loads parts of torch._dynamo by name at run time (for example
+# torch._dynamo.polyfills.fx), which PyInstaller cannot see on its own.
+hiddenimports += collect_submodules("torch._dynamo")
+hiddenimports += collect_submodules("torch.fx")
 
 # Model weights, bundled inside the app.
 datas += [("models", "models")]
@@ -31,8 +36,8 @@ if os.path.exists("video1.mp4"):
 
 # Modules imported lazily inside functions.
 hiddenimports += [
-    "app_paths", "selftest",
-    "camera.webcam_camera", "camera.gentl_camera", "camera.video_camera",
+    "app_paths", "selftest", "gentl_diagnose",
+    "camera.webcam_camera", "camera.gentl_camera", "camera.gentl_formats", "camera.gentl_process", "camera.video_camera",
     "camera.frame_utils", "camera.frame_buffer", "camera.camera_worker",
     "processing.live_pipeline", "processing.sam2_stream",
     "processing.id_manager", "processing.device_manager",

@@ -1,3 +1,4 @@
+import os
 import time
 
 from PySide6.QtCore import QThread, Signal
@@ -43,8 +44,20 @@ class CameraWorker(QThread):
         if self.camera_type == "gentl":
             if not self.gentl_file:
                 raise RuntimeError("No GenTL producer file selected.")
-            from camera.gentl_camera import GenTLCamera
-            return GenTLCamera(self.gentl_file)
+
+            # Default: run the GenTL camera in its own process, so a crash in
+            # the producer/Harvesters cannot take the app down.
+            # SPACECRAFT_CAMERA_MODE=inproc runs it inside the app instead.
+            mode = os.environ.get("SPACECRAFT_CAMERA_MODE", "process").lower()
+
+            if mode == "inproc":
+                from camera.gentl_camera import GenTLCamera
+                return GenTLCamera(self.gentl_file)
+
+            from camera.gentl_process import ProcessCamera
+            return ProcessCamera(
+                ("camera.gentl_camera", "GenTLCamera", (self.gentl_file,))
+            )
 
         raise RuntimeError("Unknown camera source.")
 
@@ -57,7 +70,12 @@ class CameraWorker(QThread):
             self.status_changed.emit("Connecting to camera...")
             self.camera.connect()
             self.camera.start()
-            self.status_changed.emit("Camera connected. Receiving frames...")
+            identity = getattr(self.camera, "identity", None)
+            self.status_changed.emit(
+                f"Camera connected: {identity}. Receiving frames..."
+                if identity
+                else "Camera connected. Receiving frames..."
+            )
 
             frame_count = 0
             fps_start = time.perf_counter()

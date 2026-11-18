@@ -6,6 +6,10 @@ import sys
 # A packaged app has no pip: stop Ultralytics from trying to auto-install packages.
 os.environ.setdefault("YOLO_AUTOINSTALL", "False")
 
+# This app never uses torch.compile; turning TorchDynamo off avoids loading
+# its (large, dynamically imported) machinery inside the packaged app.
+os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
+
 
 def resource_path(relative):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))

@@ -51,15 +51,15 @@ if not exist .venv-build-%MODE%\Scripts\python.exe (
 call .venv-build-%MODE%\Scripts\activate.bat
 
 python -m pip install --upgrade pip || goto :fail
-pip install torch==2.7.1 torchvision==0.22.1 --index-url %TORCH_INDEX% || goto :fail
+python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url %TORCH_INDEX% || goto :fail
 
 set SAM2_BUILD_CUDA=0
-pip install third_party\sam2 || goto :fail
-pip install ultralytics PySide6 opencv-python harvesters numpy pyinstaller || goto :fail
+python -m pip install third_party\sam2 || goto :fail
+python -m pip install ultralytics PySide6 opencv-python harvesters numpy pyinstaller || goto :fail
 
 python -c "import torch; print('torch', torch.__version__, '| CUDA build:', torch.version.cuda)"
 
-pyinstaller SpacecraftTracker.spec --noconfirm --clean --distpath dist\%MODE% --workpath build\%MODE% || goto :fail
+python -m PyInstaller SpacecraftTracker.spec --noconfirm --clean --distpath dist\%MODE% --workpath build\%MODE% || goto :fail
 
 REM The temporary build folder is no longer needed.
 rmdir /s /q build\%MODE%
