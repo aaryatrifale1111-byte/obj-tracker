@@ -22,12 +22,16 @@ cd /d "%~dp0"
 set MODE=%1
 if "%MODE%"=="" set MODE=cpu
 if /I "%MODE%"=="gpu" (
+    set MODE=gpu
     set TORCH_INDEX=https://download.pytorch.org/whl/cu126
+    set SPACECRAFT_APP_NAME=SpacecraftTracker_GPU
 ) else (
     set MODE=cpu
     set TORCH_INDEX=https://download.pytorch.org/whl/cpu
+    set SPACECRAFT_APP_NAME=SpacecraftTracker
 )
-echo Build mode: %MODE%   PyTorch index: %TORCH_INDEX%
+set APP=%SPACECRAFT_APP_NAME%
+echo Build mode: %MODE%   PyTorch index: %TORCH_INDEX%   App: %APP%
 
 REM Do not keep a second copy of the big downloads in pip's cache (saves disk).
 set PIP_NO_CACHE_DIR=1
@@ -55,7 +59,12 @@ python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url %TORCH_INDEX%
 
 set SAM2_BUILD_CUDA=0
 python -m pip install third_party\sam2 || goto :fail
-python -m pip install ultralytics PySide6 opencv-python harvesters numpy pyinstaller || goto :fail
+python -m pip install ultralytics PySide6 opencv-python numpy pyinstaller || goto :fail
+
+REM Critical Link documents that Harvesters 1.4.2 and newer fail with "Buffer used is too
+REM small" on their GenTL producer, and recommends Harvesters 1.4.0.
+python -m pip install harvesters==1.4.0 || goto :fail
+python -m pip show harvesters genicam | findstr /b "Name Version"
 
 python -c "import torch; print('torch', torch.__version__, '| CUDA build:', torch.version.cuda)"
 
@@ -65,9 +74,23 @@ REM The temporary build folder is no longer needed.
 rmdir /s /q build\%MODE%
 
 echo.
-echo Build finished: dist\%MODE%\SpacecraftTracker\SpacecraftTracker.exe
+if exist "dist\%MODE%\%APP%\_internal\torch\_dynamo\polyfills\fx.pyc" (
+    echo CHECK OK: torch._dynamo.polyfills.fx is inside the app.
+) else (
+    echo CHECK FAILED: torch._dynamo.polyfills.fx is NOT inside the app. Send me the lines below.
+    dir /s /b "dist\%MODE%\%APP%\_internal\torch\_dynamo\polyfills"
+)
+
+echo.
+echo Build finished: dist\%MODE%\%APP%\%APP%.exe
+if /I "%MODE%"=="gpu" (
+    REM The GPU build is meant for the NVIDIA PC; run its self-test there.
+    echo Self-test skipped for the GPU build. On the GPU PC run:  %APP%.exe --selftest
+    pause
+    exit /b 0
+)
 echo Running the self-test of the packaged app...
-dist\%MODE%\SpacecraftTracker\SpacecraftTracker.exe --selftest
+dist\%MODE%\%APP%\%APP%.exe --selftest
 echo Self-test exit code: %ERRORLEVEL%
 pause
 exit /b 0

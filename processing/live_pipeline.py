@@ -12,6 +12,7 @@ Per frame:
 process_frame() takes one BGR frame, so it can be driven from any thread.
 """
 
+import os
 import time
 
 import cv2
@@ -20,13 +21,11 @@ import torch
 from ultralytics import YOLO
 
 from processing.device_manager import DeviceManager
-from processing.id_manager import IdManager, mask_to_box
+from processing.id_manager import IdManager, mask_to_box, parse_zones
+from processing.overlay import draw_result  # noqa: F401  (re-exported)
 from processing.sam2_stream import SAM2StreamTracker
 
-_PALETTE = [
-    (66, 135, 245), (60, 200, 90), (245, 170, 50),
-    (200, 80, 220), (60, 210, 230), (240, 90, 90),
-]
+
 
 
 class LiveTrackingPipeline:
@@ -45,11 +44,28 @@ class LiveTrackingPipeline:
         match_iou=0.30,
         chain_iou=0.30,
         max_objects=6,
-        exclude_zone=(0.75, 0.88, 1.0, 1.0),
-        infer_max_side=1280,
+        exclude_zones=None,
+        infer_max_side=None,
         vos_optimized=False,
         precision="auto",
+        sam2_image_size=None,
+        sam2_keep_frames=None,
     ):
+        # CPU speed settings (measured on video1.mp4: 0.9 s instead of 11.8 s
+        # per SAM2 frame, same IDs, masks 96% identical). Each can be changed
+        # without rebuilding, e.g. for more mask detail:
+        #   SPACECRAFT_PROCESS_SIDE=1280  longest side of the frame YOLO/SAM2 get
+        #   SPACECRAFT_SAM2_SIZE=1024     SAM2's internal size (768 = middle)
+        #   SPACECRAFT_SAM2_MEMORY=32     past frames SAM2 keeps in memory
+        if infer_max_side is None:
+            infer_max_side = int(os.environ.get("SPACECRAFT_PROCESS_SIDE", "640"))
+        if sam2_image_size is None:
+            sam2_image_size = int(os.environ.get("SPACECRAFT_SAM2_SIZE", "512"))
+        if sam2_keep_frames is None:
+            sam2_keep_frames = int(os.environ.get("SPACECRAFT_SAM2_MEMORY", "3"))
+        self.sam2_image_size = sam2_image_size
+        self.sam2_keep_frames = sam2_keep_frames
+
         self.device_manager = DeviceManager(device_mode)
         self.device = self.device_manager.get_device()
 
@@ -62,7 +78,13 @@ class LiveTrackingPipeline:
         self.yolo_interval = max(1, int(yolo_interval))
         self.detect_conf = detect_conf
         self.yolo_imgsz = yolo_imgsz
-        self.exclude_zone = exclude_zone
+        # Zones (fractions of the frame) where detections are ignored, e.g. a
+        # logo or watermark burned into a test video. Default: none. Set with
+        # exclude_zones=[(x1, y1, x2, y2), ...] or the environment variable
+        #   SPACECRAFT_EXCLUDE_ZONES=x1,y1,x2,y2;x1,y1,x2,y2
+        if exclude_zones is None:
+            exclude_zones = parse_zones(os.environ.get("SPACECRAFT_EXCLUDE_ZONES", ""))
+        self.exclude_zones = [tuple(z) for z in exclude_zones]
         self.infer_max_side = infer_max_side
 
         self.ids = IdManager(
@@ -90,10 +112,14 @@ class LiveTrackingPipeline:
             self.device,
             vos_optimized=self.vos_optimized,
             precision=self.precision,
+            image_size=self.sam2_image_size,
+            keep_frames=self.sam2_keep_frames,
         )
         print(
             "Models loaded on", self.device_manager.device_name,
             "| SAM2 precision:", self.tracker.precision,
+            f"| SAM2 size {self.sam2_image_size}, memory {self.sam2_keep_frames},"
+            f" processing at {self.infer_max_side}px",
         )
 
     def reset(self):
@@ -130,14 +156,16 @@ class LiveTrackingPipeline:
             return detections
 
         h, w = frame.shape[:2]
-        zx1, zy1, zx2, zy2 = self.exclude_zone
         xyxy = results[0].boxes.xyxy.detach().cpu().numpy()
         conf = results[0].boxes.conf.detach().cpu().numpy()
 
         for box, c in zip(xyxy, conf):
             cx = (box[0] + box[2]) / 2 / w
             cy = (box[1] + box[3]) / 2 / h
-            if zx1 <= cx <= zx2 and zy1 <= cy <= zy2:
+            if any(
+                zx1 <= cx <= zx2 and zy1 <= cy <= zy2
+                for zx1, zy1, zx2, zy2 in self.exclude_zones
+            ):
                 continue  # excluded zone (e.g. overlay / watermark)
 
             detections.append({
@@ -225,30 +253,3 @@ class LiveTrackingPipeline:
             "frames_processed": self.frame_count,
         }
 
-
-def draw_result(result, hud_lines=()):
-    """Return a new BGR image with masks, boxes, IDs and HUD text drawn."""
-    out = result["frame"].copy()
-
-    for obj_id, mask in result["masks"].items():
-        color = _PALETTE[(obj_id - 1) % len(_PALETTE)]
-        m = mask.astype(bool)
-        if m.any():
-            out[m] = (0.5 * out[m] + 0.5 * np.array(color)).astype(np.uint8)
-
-    for obj_id, (x1, y1, x2, y2) in result["boxes"].items():
-        color = _PALETTE[(obj_id - 1) % len(_PALETTE)]
-        p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
-        cv2.rectangle(out, p1, p2, color, 2)
-        cv2.putText(
-            out, f"ID {obj_id}", (p1[0], max(18, p1[1] - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA,
-        )
-
-    for i, line in enumerate(hud_lines):
-        cv2.putText(
-            out, line, (10, 24 + 22 * i),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
-        )
-
-    return out

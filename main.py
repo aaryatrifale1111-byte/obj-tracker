@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QSpinBox,
     QGroupBox,
+    QLineEdit,
     QSizePolicy,
 )
 from PySide6.QtGui import QImage, QPixmap
@@ -56,6 +57,9 @@ from app_paths import YOLO_WEIGHTS, SAM2_CHECKPOINT, SAM2_CONFIG
 from camera.frame_buffer import FrameBuffer
 from camera.camera_worker import CameraWorker
 from processing.inference_worker import InferenceWorker
+from processing.tracking_publisher import (
+    TrackingPublisher, DEFAULT_HOST, DEFAULT_PORT,
+)
 
 
 class MainWindow(QMainWindow):
@@ -64,7 +68,7 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("YOLO + SAM2 Object Detection and Tracking")
-        self.resize(1200, 850)
+        self.resize(1200, 760)
 
         self.gentl_file = None
         self.video_file = None
@@ -80,33 +84,39 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
 
-        # ---- Source -------------------------------------------------
-        layout.addWidget(QLabel("Select Camera Source:"))
+        # Compact layout: fits a 1366x768 laptop screen (all controls in 4
+        # rows above the picture, statistics in 2 rows below it).
 
+        # ---- Row 1: source ------------------------------------------
+        source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("Camera source:"))
         self.source_selector = QComboBox()
         self.source_selector.addItem("Laptop Webcam", "webcam")
         self.source_selector.addItem("Video file (test)", "video")
         self.source_selector.addItem("CMV-12K Industrial Camera (GenTL)", "gentl")
         self.source_selector.currentIndexChanged.connect(self.refresh_controls)
-        layout.addWidget(self.source_selector)
+        source_row.addWidget(self.source_selector, 1)
+        layout.addLayout(source_row)
 
-        gentl_row = QHBoxLayout()
+        # ---- Row 2: GenTL producer and video file -------------------
+        files_row = QHBoxLayout()
         self.select_gentl_button = QPushButton("Select GenTL Producer")
         self.select_gentl_button.clicked.connect(self.select_gentl_file)
         self.gentl_label = QLabel("GenTL producer: Not selected")
-        gentl_row.addWidget(self.select_gentl_button)
-        gentl_row.addWidget(self.gentl_label, 1)
-        layout.addLayout(gentl_row)
-
-        video_row = QHBoxLayout()
         self.select_video_button = QPushButton("Select Video File")
         self.select_video_button.clicked.connect(self.select_video_file)
         self.video_label = QLabel("Video file: Not selected")
-        video_row.addWidget(self.select_video_button)
-        video_row.addWidget(self.video_label, 1)
-        layout.addLayout(video_row)
+        for label in (self.gentl_label, self.video_label):
+            # long paths must not widen the window
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        files_row.addWidget(self.select_gentl_button)
+        files_row.addWidget(self.gentl_label, 1)
+        files_row.addSpacing(12)
+        files_row.addWidget(self.select_video_button)
+        files_row.addWidget(self.video_label, 1)
+        layout.addLayout(files_row)
 
-        # ---- Processing options ------------------------------------
+        # ---- Row 3: processing options + tracking data sender -------
         options = QHBoxLayout()
 
         options.addWidget(QLabel("Device:"))
@@ -129,13 +139,32 @@ class MainWindow(QMainWindow):
         options.addStretch(1)
         layout.addLayout(options)
 
-        self.cuda_label = QLabel("Inference device: chosen when tracking starts")
-        layout.addWidget(self.cuda_label)
+        # ---- Row 4: tracking data sender (piezo app) ----------------
+        # Off by default. The toggle works live; IP/port apply on Start.
+        self.publisher = TrackingPublisher(DEFAULT_HOST, DEFAULT_PORT, enabled=False)
+        sender = QHBoxLayout()
+        self.send_checkbox = QCheckBox("Send tracking data to piezo app")
+        self.send_checkbox.setChecked(False)
+        self.send_checkbox.toggled.connect(self.on_send_toggled)
+        sender.addWidget(self.send_checkbox)
+        sender.addWidget(QLabel("IP:"))
+        self.send_host = QLineEdit(DEFAULT_HOST)
+        self.send_host.setMaximumWidth(120)
+        sender.addWidget(self.send_host)
+        sender.addWidget(QLabel("Port:"))
+        self.send_port = QSpinBox()
+        self.send_port.setRange(1, 65535)
+        self.send_port.setValue(DEFAULT_PORT)
+        sender.addWidget(self.send_port)
+        sender.addStretch(1)
+        layout.addLayout(sender)
 
         # ---- Preview -----------------------------------------------
         self.preview = QLabel("Live view will appear here")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(800, 450)
+        # Small minimum so the whole window fits on a 768-pixel-high screen;
+        # the picture grows with the window.
+        self.preview.setMinimumSize(320, 180)
         self.preview.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
         )
@@ -159,12 +188,18 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.reset_button)
         layout.addLayout(buttons)
 
-        # ---- Status and statistics ---------------------------------
+        # ---- Status (+ inference device) and statistics ------------
+        status_row = QHBoxLayout()
         self.status_label = QLabel("Status: Not connected")
-        layout.addWidget(self.status_label)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.cuda_label = QLabel("Inference device: chosen when tracking starts")
+        status_row.addWidget(self.status_label, 1)
+        status_row.addWidget(self.cuda_label)
+        layout.addLayout(status_row)
 
         box = QGroupBox("Live statistics")
         grid = QGridLayout(box)
+        grid.setVerticalSpacing(2)
 
         self.stat_labels = {}
         fields = [
@@ -172,14 +207,15 @@ class MainWindow(QMainWindow):
             ("processed_fps", "Processed FPS"),
             ("latency", "Frame latency (ms)"),
             ("dropped", "Dropped frames"),
+            ("device", "Device"),
             ("yolo", "YOLO (ms)"),
             ("sam", "SAM2 (ms)"),
             ("total", "Pipeline total (ms)"),
-            ("device", "Device"),
             ("objects", "Active objects"),
         ]
+        per_row = 5
         for i, (key, title) in enumerate(fields):
-            row, col = divmod(i, 3)
+            row, col = divmod(i, per_row)
             grid.addWidget(QLabel(title + ":"), row, col * 2)
             value = QLabel("-")
             value.setStyleSheet("font-weight: bold;")
@@ -231,6 +267,8 @@ class MainWindow(QMainWindow):
         self.device_selector.setEnabled(not running)
         self.interval_spin.setEnabled(not running)
         self.tracking_checkbox.setEnabled(not running)
+        self.send_host.setEnabled(not running)
+        self.send_port.setEnabled(not running)
 
         self.start_button.setEnabled(not running)
         self.stop_button.setEnabled(running and not self._stopping)
@@ -274,6 +312,11 @@ class MainWindow(QMainWindow):
         self.frame_buffer = FrameBuffer()
         self.camera_worker = None
 
+        # Apply the sender's IP/port for this run (fresh socket).
+        self.publisher.close()
+        self.publisher.host = self.send_host.text().strip() or DEFAULT_HOST
+        self.publisher.port = self.send_port.value()
+
         self.inference_worker = InferenceWorker(
             frame_buffer=self.frame_buffer,
             tracking_enabled=tracking,
@@ -282,6 +325,7 @@ class MainWindow(QMainWindow):
             yolo_weights=YOLO_WEIGHTS,
             sam2_checkpoint=SAM2_CHECKPOINT,
             sam2_config=SAM2_CONFIG,
+            publisher=self.publisher,
         )
         self.inference_worker.status_changed.connect(self.update_status)
         self.inference_worker.error_occurred.connect(self.show_error)
@@ -414,7 +458,12 @@ class MainWindow(QMainWindow):
             if worker is not None:
                 worker.wait(15000)
 
+        self.publisher.close()
         event.accept()
+
+    def on_send_toggled(self, checked):
+        """Turn the tracking-data sender on/off (works while running)."""
+        self.publisher.enabled = checked
 
 
 if __name__ == "__main__":

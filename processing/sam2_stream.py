@@ -27,7 +27,8 @@ Precision:
   * "fp32": no autocast; stored memory features are converted back to float32
     so nothing is mixed. Intended for CPUs without hardware bfloat16, where
     bf16 autocast measured ~65 s/frame in Codespaces.
-  * "auto": bf16 on CUDA, fp32 on CPU.
+  * "auto": bf16 on GPUs with native bfloat16 (RTX 30xx and newer), fp32 on
+    older GPUs (e.g. RTX 2080) and on CPU.
 """
 
 import contextlib
@@ -75,18 +76,33 @@ class SAM2StreamTracker:
         keep_frames=32,
         vos_optimized=False,
         precision="auto",
+        image_size=1024,
     ):
+        # image_size: the square size SAM2 resizes every frame to. The model
+        # was trained at 1024; 512 is ~4x less work per frame with the same
+        # weights (its position embeddings and attention adapt to the size).
+        overrides = []
+        if image_size and int(image_size) != 1024:
+            overrides.append(f"++model.image_size={int(image_size)}")
         self.predictor = build_sam2_video_predictor(
             config,
             checkpoint,
             device=str(device),
             vos_optimized=vos_optimized,
+            hydra_overrides_extra=overrides,
         )
         self.device = self.predictor.device
         self.keep_frames = keep_frames
 
         if precision == "auto":
-            precision = "bf16" if self.device.type == "cuda" else "fp32"
+            # bf16 only on GPUs with native bfloat16 (compute capability 8.0+,
+            # RTX 30xx/40xx, A-series). Older GPUs such as the RTX 20xx (7.5)
+            # would emulate it, so they use fp32 like the CPU.
+            native_bf16 = (
+                self.device.type == "cuda"
+                and torch.cuda.get_device_capability(self.device)[0] >= 8
+            )
+            precision = "bf16" if native_bf16 else "fp32"
         if precision not in ("bf16", "fp32"):
             raise ValueError("precision must be 'auto', 'bf16' or 'fp32'")
         self.precision = precision

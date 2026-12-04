@@ -21,6 +21,13 @@ for package in (
 # torch._dynamo.polyfills.fx), which PyInstaller cannot see on its own.
 hiddenimports += collect_submodules("torch._dynamo")
 hiddenimports += collect_submodules("torch.fx")
+hiddenimports += [
+    "torch._dynamo.polyfills." + name
+    for name in (
+        "builtins", "functools", "itertools", "operator", "os",
+        "pytree", "sys", "fx", "tensor", "loader",
+    )
+]
 
 # Model weights, bundled inside the app.
 datas += [("models", "models")]
@@ -41,7 +48,8 @@ hiddenimports += [
     "camera.frame_utils", "camera.frame_buffer", "camera.camera_worker",
     "processing.live_pipeline", "processing.sam2_stream",
     "processing.id_manager", "processing.device_manager",
-    "processing.inference_worker",
+    "processing.inference_worker", "processing.tracking_publisher",
+    "processing.overlay",
 ]
 
 a = Analysis(
@@ -53,17 +61,21 @@ a = Analysis(
     hookspath=[],
     runtime_hooks=[],
     excludes=["tkinter"],
-    noarchive=False,
+    noarchive=True,    # modules stay as files in _internal (easy to verify)
 )
 
 pyz = PYZ(a.pure)
+
+# build_windows.bat gpu sets this to "SpacecraftTracker_GPU" so the two builds
+# cannot be mixed up (different exe name and folder).
+APP_NAME = os.environ.get("SPACECRAFT_APP_NAME", "SpacecraftTracker")
 
 exe = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
-    name="SpacecraftTracker",
+    name=APP_NAME,
     console=True,      # keep the console while testing; set False for release
     upx=False,
 )
@@ -74,5 +86,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="SpacecraftTracker",
+    name=APP_NAME,
 )

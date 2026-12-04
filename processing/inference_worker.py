@@ -4,6 +4,7 @@ import traceback
 from PySide6.QtCore import QThread, Signal
 
 from camera.frame_utils import FramePreparer
+from processing.overlay import scale_result_to
 
 
 class InferenceWorker(QThread):
@@ -31,8 +32,13 @@ class InferenceWorker(QThread):
         sam2_checkpoint,
         sam2_config,
         infer_max_side=1280,
+        publisher=None,
     ):
         super().__init__()
+
+        # Optional TrackingPublisher (sends per-frame tracking data over UDP
+        # to the piezo app). Does nothing while its .enabled is False.
+        self.publisher = publisher
 
         self.frame_buffer = frame_buffer
         self.tracking_enabled = tracking_enabled
@@ -73,7 +79,8 @@ class InferenceWorker(QThread):
                     sam2_config=self.sam2_config,
                     device_mode=self.device_mode,
                     yolo_interval=self.yolo_interval,
-                    infer_max_side=self.infer_max_side,
+                    # processing size comes from the pipeline's speed settings;
+                    # self.infer_max_side is only the DISPLAY size (sharp view)
                 )
                 pipeline.load_models()
                 device_name = pipeline.device_manager.device_name
@@ -101,6 +108,7 @@ class InferenceWorker(QThread):
         window_frames = 0
         window_start = time.perf_counter()
         processed_fps = 0.0
+        tracked_frames = 0          # frame counter for the tracking-data sender
 
         while not self._stop_requested:
             item = self.frame_buffer.wait_newer(last_seq, timeout=0.2)
@@ -120,8 +128,18 @@ class InferenceWorker(QThread):
 
             if pipeline is not None:
                 result = pipeline.process_frame(prepared, capture_ts=captured_at)
+
+                # Tracking data for the piezo app, right after SAM2's masks.
+                # `frame` is the camera frame before any resizing, so values
+                # come out in full-resolution pixels. publish() never raises.
+                tracked_frames += 1
+                if self.publisher is not None:
+                    self.publisher.publish(result, frame, tracked_frames)
+
                 latency_ms = (time.perf_counter() - captured_at) * 1000.0
-                image = draw_result(result, [
+                # Draw on the full-resolution picture, not the smaller copy
+                # YOLO and SAM2 worked on.
+                image = draw_result(scale_result_to(result, prepared), [
                     f"{device_name}   objects: {len(result['active_ids'])}",
                     f"latency {latency_ms:.0f} ms",
                 ])

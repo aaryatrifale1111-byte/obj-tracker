@@ -68,6 +68,23 @@ def mask_to_box(mask):
     )
 
 
+def parse_zones(text):
+    """
+    "x1,y1,x2,y2;x1,y1,x2,y2" (fractions of the frame, 0..1) -> list of tuples.
+    Detections whose centre lies inside a zone are ignored entirely.
+    """
+    zones = []
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        values = [float(v) for v in part.split(",")]
+        if len(values) != 4:
+            raise ValueError(f"Bad zone '{part}': expected x1,y1,x2,y2")
+        zones.append(tuple(values))
+    return zones
+
+
 class IdManager:
 
     def __init__(
@@ -128,7 +145,16 @@ class IdManager:
 
         areas = {obj_id: int(m.sum()) for obj_id, m in masks.items()}
 
-        # 1) Detections that land on an existing object's mask pixels.
+        # 1) Detections that belong to an existing object. A detection counts as
+        #    "already tracked" if it overlaps the object's mask pixels OR the
+        #    bounding box of its mask (the notebook uses the box; the pixel test
+        #    alone misses thin or diagonal objects whose mask fills little of
+        #    their box, which would wrongly start a duplicate ID).
+        mask_boxes = {
+            obj_id: mask_to_box(mask)
+            for obj_id, mask in masks.items()
+            if areas[obj_id] >= self.min_mask_area
+        }
         unmatched = []
         for det in detections:
             matched = False
@@ -136,6 +162,10 @@ class IdManager:
                 if areas[obj_id] < self.min_mask_area:
                     continue
                 if mask_box_iou(mask, det["box"], areas[obj_id]) >= self.match_iou:
+                    matched = True
+                    break
+                mbox = mask_boxes.get(obj_id)
+                if mbox is not None and box_iou(mbox, det["box"]) >= self.match_iou:
                     matched = True
                     break
             if not matched:
